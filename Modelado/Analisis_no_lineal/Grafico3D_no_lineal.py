@@ -11,16 +11,29 @@ Analisis grafico 3D de ramas de equilibrio y trayectorias.
 """
 
 # ========================================
-#           Librerias utilizadas
+#          Librerias utilizadas
 # ========================================
+
+import sys
+from pathlib import Path
+
+# Directorio raiz del proyecto: Modelado
+
+RUTA_MODELO = Path(__file__).resolve().parent.parent
+
+if str(RUTA_MODELO) not in sys.path:
+    sys.path.insert(0, str(RUTA_MODELO))
+
+# Librerias externas
 
 import numpy as np
 import matplotlib.pyplot as plt
 
-from pathlib import Path
 from scipy.optimize import root
 from scipy.integrate import solve_ivp
 from matplotlib.lines import Line2D
+
+# Modulos propios del proyecto
 
 from Codigos_generales.parametros import (
     parametros,
@@ -32,7 +45,6 @@ from Codigos_generales.modelado_no_lineal import (
     crear_entrada,
     variables_algebraicas
 )
-
 # =====================================
 #       Configuracion general
 # =====================================
