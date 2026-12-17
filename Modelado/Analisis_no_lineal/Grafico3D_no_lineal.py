@@ -43,7 +43,10 @@ from Codigos_generales.parametros import (
 from Codigos_generales.modelado_no_lineal import (
     modelo,
     crear_entrada,
-    variables_algebraicas
+    variables_algebraicas,
+    salidas,
+    ESTADOS,
+    SALIDAS
 )
 # =====================================
 #       Configuracion general
@@ -52,6 +55,7 @@ from Codigos_generales.modelado_no_lineal import (
 P_min = 50
 P_max = 150
 P_basal = 93
+Pss_basal = 7.4  # mmHg; segunda entrada mantenida constante
 paso = 0.5
 
 presiones = np.arange(
@@ -68,7 +72,7 @@ COLORES = {
     130: "tab:purple"
 }
 
-t_final = 1800
+t_final = 1800  # minutos, de acuerdo con las unidades del modelo
 
 t_eval = np.concatenate((
     [0.0],
@@ -76,7 +80,14 @@ t_eval = np.concatenate((
 ))
 
 CARPETA_IMAGENES = Path("Imagenes_3D")
-CARPETA_IMAGENES.mkdir(exist_ok=True)
+GRAFICAR_ESTADOS = True  # False: solo las tres figuras de salidas
+
+SALIDAS_ESPERADAS = ("CBV", "VLCR", "VBR", "Vtot", "CBF", "PIC", "PPC", "Ca")
+if tuple(SALIDAS) != SALIDAS_ESPERADAS:
+    raise ValueError("Actualizar modelado_no_lineal.py a las salidas de la seccion 1.4.")
+
+INDICE_SALIDA = {nombre: i for i, nombre in enumerate(SALIDAS)}
+INDICE_ESTADO = {nombre: i for i, nombre in enumerate(ESTADOS)}
 
 # =====================================
 #     Configuraciones del modelo
@@ -146,7 +157,7 @@ def admisible(x, p, entrada):
 def hallar_equilibrio(p, presion, x_estimado):
 
     entrada = crear_entrada(
-        presion, presion, 10
+        presion, presion, 10, Pss0=Pss_basal
     )
 
     escalas = np.array([
@@ -203,7 +214,7 @@ def hallar_equilibrio(p, presion, x_estimado):
 def calcular_rama(p):
 
     rama = np.full(
-        (len(presiones), 6),
+        (len(presiones), len(ESTADOS)),
         np.nan
     )
 
@@ -288,7 +299,7 @@ def generar_perturbaciones(xe):
 def integrar(p, presion, x_ini):
 
     entrada = crear_entrada(
-        presion, presion, 10
+        presion, presion, 10, Pss0=Pss_basal
     )
 
     def evento_volumen(t, x):
@@ -351,224 +362,170 @@ def integrar(p, presion, x_ini):
     return None
 
 # =====================================
-#     Proyeccion de salidas algebraicas
+#      Proyeccion de salidas: y=h(x,u)
 # =====================================
 
-def salida_presiones_equilibrio(x, p, presion):
+def salida_equilibrio(x, p, presion):
+    entrada = crear_entrada(presion, presion, 10, Pss0=Pss_basal)
+    return salidas(0, x, p, entrada)
 
-    entrada = crear_entrada(
-        presion, presion, 10
-    )
 
-    z = variables_algebraicas(
-        0, x, p, entrada
-    )
-
-    return np.array([
-        z["pbar"],
-        z["Psas"],
-        z["Pven"]
-    ])
-
-def proyectar_rama_presiones(rama, p):
-
-    salidas = np.full(
-        (len(presiones), 3),
-        np.nan
-    )
+def proyectar_rama_salidas(rama, p):
+    Z = np.full((len(presiones), len(SALIDAS)), np.nan)
 
     for i, x in enumerate(rama):
-
-        if not np.all(np.isfinite(x)):
-            continue
-
-        try:
-            salidas[i, :] = salida_presiones_equilibrio(
-                x, p, presiones[i]
-            )
-        except Exception:
-            pass
-
-    return salidas
-
-def proyectar_trayectoria_presiones(Y, p, presion):
-
-    Z = np.full(
-        (3, Y.shape[1]),
-        np.nan
-    )
-
-    entrada = crear_entrada(
-        presion, presion, 10
-    )
-
-    for j in range(Y.shape[1]):
-
-        z = variables_algebraicas(
-            0, Y[:, j], p, entrada
-        )
-
-        Z[:, j] = [
-            z["pbar"],
-            z["Psas"],
-            z["Pven"]
-        ]
+        if np.all(np.isfinite(x)):
+            Z[i, :] = salida_equilibrio(x, p, presiones[i])
 
     return Z
+
+
+def proyectar_trayectoria_salidas(Y, p, presion, tiempos):
+    entrada = crear_entrada(presion, presion, 10, Pss0=Pss_basal)
+    if len(tiempos) != Y.shape[1]:
+        raise ValueError("Los tiempos deben coincidir con las columnas de Y.")
+
+    return np.column_stack([
+        salidas(t, x, p, entrada)
+        for t, x in zip(tiempos, Y.T)
+    ])
+
 
 # =====================================
 #     Calculo de los tres escenarios
 # =====================================
 
-resultados = []
+def calcular_resultados():
+    resultados = []
 
-for nombre, p in configuraciones:
+    for nombre, p in configuraciones:
 
-    print("\n" + "=" * 70)
-    print(f"Escenario: {nombre}")
-    print("=" * 70)
+        print("\n" + "=" * 70)
+        print(f"Escenario: {nombre}")
+        print("=" * 70)
 
-    rama = calcular_rama(p)
+        rama = calcular_rama(p)
 
-    n_validos = np.sum(
-        np.all(np.isfinite(rama), axis=1)
-    )
-
-    print(
-        f"Equilibrios admisibles: "
-        f"{n_validos}/{len(presiones)}"
-    )
-
-    seleccionados = []
-    trayectorias = []
-
-    for presion in P_seleccionadas:
-
-        i = np.argmin(
-            np.abs(presiones - presion)
+        n_validos = np.sum(
+            np.all(np.isfinite(rama), axis=1)
         )
 
-        xe = rama[i].copy()
-
-        if not np.all(np.isfinite(xe)):
-            print(
-                f"No se encontro equilibrio admisible "
-                f"para {presion} mmHg"
-            )
-            continue
-
-        ze = salida_presiones_equilibrio(
-            xe, p, presion
+        print(
+            f"Equilibrios admisibles: "
+            f"{n_validos}/{len(presiones)}"
         )
 
-        seleccionados.append({
-            "presion": presion,
-            "xe": xe,
-            "ze": ze
-        })
+        seleccionados = []
+        trayectorias = []
 
-        condiciones = generar_perturbaciones(xe)
+        for presion in P_seleccionadas:
 
-        for j, x_ini in enumerate(condiciones):
-
-            print(
-                f"Integrando {nombre} | "
-                f"Pao={presion} mmHg | "
-                f"Trayectoria {j+1}"
+            i = np.argmin(
+                np.abs(presiones - presion)
             )
 
-            Y = integrar(
-                p, presion, x_ini
-            )
+            xe = rama[i].copy()
 
-            if Y is None:
-                print("  -> Trayectoria rechazada")
+            if not np.all(np.isfinite(xe)):
+                print(
+                    f"No se encontro equilibrio admisible "
+                    f"para {presion} mmHg"
+                )
                 continue
 
-            error_final = np.max(
-                np.abs((Y[:, -1] - xe) / xe)
+            ze = salida_equilibrio(
+                xe, p, presion
             )
 
-            Zpres = proyectar_trayectoria_presiones(
-                Y, p, presion
-            )
-
-            print(
-                f"  -> Desviacion final: "
-                f"{100*error_final:.6f} %"
-            )
-
-            trayectorias.append({
+            seleccionados.append({
                 "presion": presion,
-                "id": j,
                 "xe": xe,
-                "Y": Y,
-                "Zpres": Zpres
+                "ze": ze
             })
 
-    rama_pres = proyectar_rama_presiones(
-        rama, p
-    )
+            condiciones = generar_perturbaciones(xe)
 
-    resultados.append({
-        "nombre": nombre,
-        "parametros": p,
-        "rama": rama,
-        "rama_pres": rama_pres,
-        "seleccionados": seleccionados,
-        "trayectorias": trayectorias,
-        "n_validos": n_validos
-    })
+            for j, x_ini in enumerate(condiciones):
+
+                print(
+                    f"Integrando {nombre} | "
+                    f"Pao={presion} mmHg | "
+                    f"Trayectoria {j+1}"
+                )
+
+                Y = integrar(
+                    p, presion, x_ini
+                )
+
+                if Y is None:
+                    print("  -> Trayectoria rechazada")
+                    continue
+
+                error_final = np.max(
+                    np.abs((Y[:, -1] - xe) / xe)
+                )
+
+                Z = proyectar_trayectoria_salidas(
+                    Y, p, presion, t_eval
+                )
+
+                print(
+                    f"  -> Desviacion final: "
+                    f"{100*error_final:.6f} %"
+                )
+
+                trayectorias.append({
+                    "presion": presion,
+                    "id": j,
+                    "xe": xe,
+                    "Y": Y,
+                    "Z": Z
+                })
+
+        rama_salidas = proyectar_rama_salidas(
+            rama, p
+        )
+
+        resultados.append({
+            "nombre": nombre,
+            "parametros": p,
+            "rama": rama,
+            "rama_salidas": rama_salidas,
+            "seleccionados": seleccionados,
+            "trayectorias": trayectorias,
+            "n_validos": n_validos
+        })
+    return resultados
+
 
 # =====================================
 #   Print lindo de puntos de equilibrio
 # =====================================
 
-print("\n" + "=" * 100)
-print("PUNTOS DE EQUILIBRIO SELECCIONADOS")
-print("=" * 100)
+def imprimir_equilibrios(resultados):
+    print("\n" + "=" * 100)
+    print("PUNTOS DE EQUILIBRIO SELECCIONADOS")
+    print("=" * 100)
 
-for res in resultados:
+    for res in resultados:
+        print(f"\nEscenario: {res['nombre']}")
+        if not res["seleccionados"]:
+            print("No hay equilibrios seleccionados.")
+            continue
 
-    print("\n" + "-" * 100)
-    print(f"Escenario: {res['nombre']}")
-    print("-" * 100)
+        # Dos tablas para evitar filas excesivamente anchas.
+        for titulo, nombres, clave in (
+            ("Estados", ESTADOS, "xe"),
+            ("Salidas de la seccion 1.4", SALIDAS, "ze"),
+        ):
+            print(f"\n{titulo}")
+            print(f"{'Pao':>10}" + "".join(f"{n:>12}" for n in nombres))
+            for sel in res["seleccionados"]:
+                print(f"{sel['presion']:10.2f}" + "".join(
+                    f"{v:12.6f}" if n == "Ca" else f"{v:12.4f}"
+                    for n, v in zip(nombres, sel[clave])
+                ))
 
-    if len(res["seleccionados"]) == 0:
-        print("No hay equilibrios seleccionados.")
-        continue
-
-    encabezado = (
-        f"{'Pao':>8}"
-        f"{'Va':>12}"
-        f"{'Vv':>12}"
-        f"{'W':>12}"
-        f"{'Vven':>12}"
-        f"{'Vsas':>12}"
-        f"{'Ca':>12}"
-        f"{'pbar':>12}"
-        f"{'Psas':>12}"
-        f"{'Pven':>12}"
-    )
-    print(encabezado)
-
-    for sel in res["seleccionados"]:
-
-        xe = sel["xe"]
-        ze = sel["ze"]
-
-        print(
-            f"{sel['presion']:8.2f}"
-            f"{xe[0]:12.4f}"
-            f"{xe[1]:12.4f}"
-            f"{xe[2]:12.4f}"
-            f"{xe[3]:12.4f}"
-            f"{xe[4]:12.4f}"
-            f"{xe[5]:12.6f}"
-            f"{ze[0]:12.4f}"
-            f"{ze[1]:12.4f}"
-            f"{ze[2]:12.4f}"
-        )
 
 # =====================================
 #      Funcion generica de ploteo
@@ -618,6 +575,9 @@ def graficar_tres_paneles(
                     Txyz[:, validos_tr]
                 )
 
+    if not coords:
+        raise ValueError("No hay equilibrios ni trayectorias finitas para graficar.")
+
     coords = np.concatenate(
         coords,
         axis=1
@@ -648,7 +608,7 @@ def graficar_tres_paneles(
     for k, res in enumerate(resultados, start=1):
 
         ax = fig.add_subplot(
-            1, 3, k,
+            1, len(resultados), k,
             projection="3d"
         )
 
@@ -661,9 +621,9 @@ def graficar_tres_paneles(
 
         # Rama de equilibrios
         ax.plot(
-            rama_xyz[validos, 0],
-            rama_xyz[validos, 1],
-            rama_xyz[validos, 2],
+            rama_xyz[:, 0],
+            rama_xyz[:, 1],
+            rama_xyz[:, 2],
             color="red",
             linestyle="--",
             linewidth=2.0,
@@ -904,66 +864,94 @@ def graficar_tres_paneles(
     return fig
 
 # =====================================
-#   Figura 1: Proyeccion volumetrica
+#     Definicion de proyecciones 3D
 # =====================================
 
-fig1 = graficar_tres_paneles(
-    resultados=resultados,
-    titulo_general=(
-        "Ramas de equilibrio: redistribucion volumetrica intracraneal\n"
-        "Barrido de presion arterial: 50-150 mmHg"
-    ),
-    nombre_archivo="Ramas_equilibrio_volumetrico_v04",
-    obtener_rama_xyz=lambda res: res["rama"][:, [2, 3, 4]],
-    obtener_tray_xyz=lambda tr: tr["Y"][[2, 3, 4], :],
-    obtener_sel_xyz=lambda sel: sel["xe"][[2, 3, 4]],
-    etiquetas_ejes=(
-        "Volumen intersticial W [mL]",
-        "Volumen ventricular Vven [mL]",
-        "Volumen subaracnoideo Vsas [mL]"
+ETIQUETAS_SALIDAS = {
+    "CBV": "Volumen sanguineo CBV [mL]",
+    "VLCR": "Volumen de LCR VLCR [mL]",
+    "VBR": "Volumen encerrado por la pia VBR [mL]",
+    "Vtot": "Volumen intracraneal total [mL]",
+    "CBF": "Flujo sanguineo CBF [mL/min]",
+    "PIC": "Presion intracraneal PIC [mmHg]",
+    "PPC": "Presion de perfusion PPC [mmHg]",
+    "Ca": "Distensibilidad Ca [mL/mmHg]",
+}
+
+ETIQUETAS_ESTADOS = {
+    "Va": "Volumen arterial Va [mL]",
+    "Vv": "Volumen venoso Vv [mL]",
+    "W": "Volumen intersticial W [mL]",
+    "Vven": "Volumen ventricular Vven [mL]",
+    "Vsas": "Volumen subaracnoideo Vsas [mL]",
+    "Ca": "Distensibilidad Ca [mL/mmHg]",
+}
+
+
+def graficar_proyeccion(resultados, variables, titulo, archivo, espacio="salidas"):
+    if espacio == "salidas":
+        indices = [INDICE_SALIDA[n] for n in variables]
+        clave_rama, clave_tray, clave_sel = "rama_salidas", "Z", "ze"
+        etiquetas = ETIQUETAS_SALIDAS
+    elif espacio == "estados":
+        indices = [INDICE_ESTADO[n] for n in variables]
+        clave_rama, clave_tray, clave_sel = "rama", "Y", "xe"
+        etiquetas = ETIQUETAS_ESTADOS
+    else:
+        raise ValueError("espacio debe ser 'salidas' o 'estados'.")
+
+    return graficar_tres_paneles(
+        resultados=resultados,
+        titulo_general=(
+            titulo + "\n"
+            f"Barrido Pao: {P_min}-{P_max} mmHg | Pss: {Pss_basal} mmHg"
+        ),
+        nombre_archivo=archivo,
+        obtener_rama_xyz=lambda res: res[clave_rama][:, indices],
+        obtener_tray_xyz=lambda tr: tr[clave_tray][indices, :],
+        obtener_sel_xyz=lambda sel: sel[clave_sel][indices],
+        etiquetas_ejes=tuple(etiquetas[n] for n in variables),
     )
-)
 
-# =====================================
-#   Figura 2: Proyeccion vascular
-# =====================================
 
-fig2 = graficar_tres_paneles(
-    resultados=resultados,
-    titulo_general=(
-        "Ramas de equilibrio: dinamica vascular y autoregulacion cerebral\n"
-        "Barrido de presion arterial: 50-150 mmHg"
-    ),
-    nombre_archivo="Ramas_equilibrio_vascular_v04",
-    obtener_rama_xyz=lambda res: res["rama"][:, [0, 1, 5]],
-    obtener_tray_xyz=lambda tr: tr["Y"][[0, 1, 5], :],
-    obtener_sel_xyz=lambda sel: sel["xe"][[0, 1, 5]],
-    etiquetas_ejes=(
-        "Volumen arterial Va [mL]",
-        "Volumen venoso Vv [mL]",
-        "Distensibilidad Ca [mL/mmHg]"
+def main():
+    CARPETA_IMAGENES.mkdir(parents=True, exist_ok=True)
+    resultados = calcular_resultados()
+    imprimir_equilibrios(resultados)
+
+    # Tres proyecciones que cubren las ocho salidas definitivas.
+    graficar_proyeccion(
+        resultados, ("CBV", "VLCR", "VBR"),
+        "Ramas de equilibrio: redistribucion volumetrica intracraneal",
+        "Salidas_3D_volumetricas",
     )
-)
+    graficar_proyeccion(
+        resultados, ("CBF", "PIC", "PPC"),
+        "Ramas de equilibrio: hemodinamica cerebral",
+        "Salidas_3D_hemodinamicas",
+    )
+    graficar_proyeccion(
+        resultados, ("Vtot", "CBF", "Ca"),
+        "Ramas de equilibrio: volumen total y autorregulacion",
+        "Salidas_3D_autorregulacion",
+    )
 
-# =====================================
-#   Figura 3: Presiones intracraneales
-# =====================================
+    # Proyecciones del estado original, utiles para analizar la dinamica.
+    if GRAFICAR_ESTADOS:
+        graficar_proyeccion(
+            resultados, ("W", "Vven", "Vsas"),
+            "Ramas de equilibrio: compartimentos liquidos",
+            "Estados_3D_compartimentos", espacio="estados",
+        )
+        graficar_proyeccion(
+            resultados, ("Va", "Vv", "Ca"),
+            "Ramas de equilibrio: dinamica vascular y autorregulacion",
+            "Estados_3D_vasculares", espacio="estados",
+        )
 
-fig3 = graficar_tres_paneles(
-    resultados=resultados,
-    titulo_general=(
-        "Ramas de equilibrio: presiones intracraneales\n"
-        "Barrido de presion arterial: 50-150 mmHg"
-    ),
-    nombre_archivo="Ramas_equilibrio_presiones_v04",
-    obtener_rama_xyz=lambda res: res["rama_pres"][:, [0, 1, 2]],
-    obtener_tray_xyz=lambda tr: tr["Zpres"][[0, 1, 2], :],
-    obtener_sel_xyz=lambda sel: sel["ze"][[0, 1, 2]],
-    etiquetas_ejes=(
-    "Presion intersticial media [mmHg]",
-    "Presion subaracnoidea [mmHg]",
-    "Presion ventricular [mmHg]"
-)
-)
+    plt.show()
+    return resultados
 
-plt.show()
+
+if __name__ == "__main__":
+    main()

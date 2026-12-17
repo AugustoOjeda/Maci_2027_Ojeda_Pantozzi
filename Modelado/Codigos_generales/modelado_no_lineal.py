@@ -27,9 +27,8 @@ ESTADOS = [
 ]
 
 SALIDAS = [
-    "Pa", "Pc", "Pv", "pbar",
-    "Psas", "Pven", "Q2", "V",
-    "Sbar", "Si"
+    "CBV", "VLCR", "VBR", "Vtot",
+    "CBF", "PIC", "PPC", "Ca"
 ]
 
 ENTRADAS = [
@@ -304,10 +303,27 @@ def variables_algebraicas(t, x, p, u):
         1 - A * np.tanh(p["g"] * e / A)
     )
 
-    # 14. Volumen vascular total
-    V = Va + Vv + p["Vc0"]
+    # 14. Salidas del modelo (sección 1.4 del informe)
+    CBV = Va + Vv + p["Vc0"]
+    VLCR = Vven + Vsas
+    VBR = geo["VBR"]
+    Vtot = geo["Vtot"]
+    CBF = Q2
+    PIC = Psas
+    PPC = Pao - PIC
+
+    # Se conserva la clave anterior para compatibilidad.
+    V = CBV
 
     return {
+        "CBV": CBV,
+        "VLCR": VLCR,
+        "VBR": VBR,
+        "Vtot": Vtot,
+        "CBF": CBF,
+        "PIC": PIC,
+        "PPC": PPC,
+        "Ca": Ca,
         "Pa": Pa,
         "Pc": Pc,
         "Pv": Pv,
