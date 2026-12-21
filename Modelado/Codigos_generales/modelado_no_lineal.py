@@ -27,8 +27,7 @@ ESTADOS = [
 ]
 
 SALIDAS = [
-    "CBV", "VLCR", "VBR", "Vtot",
-    "CBF", "PIC", "PPC", "Ca"
+    "CBV", "VLCR", "VBR", "Vtot"
 ]
 
 ENTRADAS = [
@@ -36,6 +35,53 @@ ENTRADAS = [
 ]
 
 PA_POR_MMHG = 133.322387415
+
+# Ecuacion de salida (57), seccion 1.4:
+# y = C @ x + d(p), con D = 0. Vc = Vc0 y Vcel son constantes.
+# Orden de estados: Va, Vv, W, Vven, Vsas, Ca.
+C = np.array([
+    [1, 1, 0, 0, 0, 0],  # CBV
+    [0, 0, 0, 1, 1, 0],  # VLCR
+    [1, 1, 1, 1, 0, 0],  # VBR
+    [1, 1, 1, 1, 1, 0],  # Vtot
+], dtype=float)
+C.setflags(write=False)
+
+ETIQUETAS_SALIDAS = {
+    "CBV": ("Volumen sanguíneo cerebral", "mL"),
+    "VLCR": ("Volumen total de LCR", "mL"),
+    "VBR": ("Volumen encerrado por la superficie pial", "mL"),
+    "Vtot": ("Volumen intracraneal total", "mL"),
+}
+ETIQUETAS_ESTADOS = {
+    "Va": ("Volumen arterial-arteriolar", "mL"),
+    "Vv": ("Volumen venoso-venular", "mL"),
+    "W": ("Volumen intersticial", "mL"),
+    "Vven": ("Volumen ventricular", "mL"),
+    "Vsas": ("Volumen subaracnoideo", "mL"),
+    "Ca": ("Distensibilidad arterial-arteriolar", "mL/mmHg"),
+}
+
+
+def termino_independiente_salida(p):
+    return np.array([p["Vc0"], 0., p["Vcel"] + p["Vc0"],
+                     p["Vcel"] + p["Vc0"]], dtype=float)
+
+
+def salidas(t, x, p, u=None):
+    """Ecuacion (57): y = C x + d. No depende directamente de t ni de u.
+
+    x: vector (6,) o matriz (6, N), por ejemplo solve_ivp(...).y.
+    Devuelve respectivamente (4,) o (4, N), siempre en orden SALIDAS.
+    """
+    x = np.asarray(x, dtype=float)
+    d = termino_independiente_salida(p)
+    if x.ndim == 1 and x.shape == (len(ESTADOS),):
+        return C @ x + d
+    if x.ndim == 2 and x.shape[0] == len(ESTADOS):
+        return C @ x + d[:, None]
+    raise ValueError("x debe tener dimensiones (6,) o (6, N).")
+
 
 # ================================
 #      Definicion del modelo
@@ -51,16 +97,7 @@ def geometria(x, p):
 
     Va, Vv, W, Vven, Vsas, Ca = x
 
-    VBR = (
-        p["Vcel"]
-        + p["Vc0"]
-        + Va
-        + Vv
-        + W
-        + Vven
-    )
-
-    Vtot = VBR + Vsas
+    CBV, VLCR, VBR, Vtot = salidas(0, x, p)
 
     delta_Vbr = VBR - p["VBR0"]
 
@@ -76,6 +113,8 @@ def geometria(x, p):
     phi = W / (W + p["Vcel"])
 
     return {
+        "CBV": CBV,
+        "VLCR": VLCR,
         "VBR": VBR,
         "Vtot": Vtot,
         "delta_Vbr": delta_Vbr,
@@ -247,12 +286,8 @@ def variables_algebraicas(t, x, p, u):
     # 7. Resistencia precapilar
     Rpre = p["Rpre0"] * (p["Va0"] / Va)**2
 
-    # 8. Resistencia ventricular
-    Rpre = p["Rpre0"] * (p["Va0"] / Va)**2
-    
-    Rven = (
-    250 + 10 * np.exp(0.048 * Sbar)
-    ) / 60
+    # 8. Resistencia ventricular (parametros de la tabla, mismos valores).
+    Rven = p["Rven0"] + p["alpha_v"] * np.exp(p["beta_v"] * Sbar)
     
     # 9. Presión capilar
     Pc = (
@@ -304,10 +339,11 @@ def variables_algebraicas(t, x, p, u):
     )
 
     # 14. Salidas del modelo (sección 1.4 del informe)
-    CBV = Va + Vv + p["Vc0"]
-    VLCR = Vven + Vsas
+    CBV = geo["CBV"]
+    VLCR = geo["VLCR"]
     VBR = geo["VBR"]
     Vtot = geo["Vtot"]
+    # Magnitudes auxiliares: no forman parte del vector y.
     CBF = Q2
     PIC = Psas
     PPC = Pao - PIC
@@ -395,12 +431,6 @@ def modelo(t, x, p, u):
         dCa_dt
     ])
 
-def salidas(t, x, p, u):
-
-    z = variables_algebraicas(t, x, p, u)
-
-    return np.array([z[nombre] for nombre in SALIDAS])
-
 def crear_entrada(Pao0, Paof, tcambio, Pss0=7.4, Pssf=None):
 
     if Pssf is None:
@@ -441,3 +471,153 @@ def verificar_balances(t, x, p, u):
         "error_capilar": error_capilar,
         "error_global": error_global
     }
+
+
+# =============================================================
+# Herramientas compartidas de equilibrio (utilizadas en 2D y 3D)
+# =============================================================
+
+PARAMETROS_REQUERIDOS = (
+    'Va0', 'Vv0', 'Vc0', 'W0', 'Vven0', 'Vsas0', 'Vcel', 'VBR0',
+    'Psas0', 'kE', 'a', 'b', 'G', 'M', 'alpha', 'pbar0', 'Pv0', 'Cv',
+    'Gamma', 'kstretch', 'Ae', 'k0', 'Gep0', 'Gpi0', 'Ra', 'Rpre0',
+    'Rpost', 'Rb', 'Rout', 'Kf', 'Omega', 'If', 'Qn', 'Can', 'Ad',
+    'Ac', 'g', 'tau', 'Rven0', 'alpha_v', 'beta_v'
+)
+DIAGNOSTICOS = ('CBF', 'PIC', 'PPC', 'Ca', 'Pa', 'Pc', 'Pv', 'pbar',
+                'Psas', 'Pven', 'Sbar', 'Si', 'T', 'Jf', 'Qep', 'Qbf',
+                'Qven', 'Qout', 'Rven', 'phi', 'delta_Vtot')
+
+
+def verificar_parametros_modelo(p):
+    faltantes = [n for n in PARAMETROS_REQUERIDOS if n not in p]
+    if faltantes:
+        raise ValueError('parametros.py incompatible; faltan: ' + ', '.join(faltantes))
+    if not all(np.isfinite(p[n]) for n in PARAMETROS_REQUERIDOS):
+        raise ValueError('Todos los parámetros del modelo deben ser finitos.')
+
+
+def entrada_constante(Pao, Pss):
+    """Entradas fijas para calcular cada equilibrio o trayectoria local."""
+    return crear_entrada(Pao, Pao, 0., Pss0=Pss, Pssf=Pss)
+
+
+def estado_referencia(p):
+    return np.array([p['Va0'], p['Vv0'], p['W0'], p['Vven0'],
+                     p['Vsas0'], p['Can']], dtype=float)
+
+
+def escalas_residuos(p):
+    escalas = np.array([p['Qn'], p['Qn'], p['If'], p['If'], p['If'],
+                        p['Can'] / p['tau']], dtype=float)
+    if not np.all(np.isfinite(escalas)) or np.any(escalas <= 0):
+        raise ValueError('Las escalas de residuos deben ser positivas y finitas.')
+    return escalas
+
+
+def admisible(x, z):
+    """Dominio físico básico del modelo; no implica estabilidad ni validez clínica."""
+    x = np.asarray(x)
+    if x.shape != (len(ESTADOS),) or not np.all(np.isfinite(x)) or np.any(x <= 0):
+        return False
+    if not all(np.isfinite(v) for v in z.values()):
+        return False
+    return (z['T'] > 0 and z['kh'] > 0 and z['Gep'] > 0 and z['Gpi'] > 0
+            and 0 < z['phi'] < 1 and 0 < z['Ri'] < z['Re'])
+
+
+def hallar_equilibrio(p, Pao, Pss, x_estimado=None, tol_residuo=1e-8):
+    """Resuelve f(x,u)=0; verifica residuos normalizados y admisibilidad.
+
+    Se intenta primero en coordenadas normalizadas; si falla, en coordenadas
+    logarítmicas para mantener positivos los estados. No se acepta una raíz
+    solamente por el indicador de éxito del solver.
+    """
+    from scipy.optimize import root
+
+    verificar_parametros_modelo(p)
+    x_ref = estado_referencia(p)
+    escalas = escalas_residuos(p)
+    semilla = x_ref if x_estimado is None else np.asarray(x_estimado, dtype=float)
+    if (semilla.shape != x_ref.shape or not np.all(np.isfinite(semilla))
+            or np.any(semilla <= 0) or np.any(x_ref <= 0)):
+        raise ValueError('Las semillas y estados de referencia deben ser positivos y finitos.')
+    u = entrada_constante(Pao, Pss)
+    r = dict(Pao=float(Pao), Pss=float(Pss), Xe=np.full(len(ESTADOS), np.nan),
+             Ye=np.full(len(SALIDAS), np.nan), auxiliares={}, residuo=np.inf,
+             convergencia=False, raiz_valida=False, admisible=False,
+             estado='FALLO NUMERICO', mensaje='')
+    for logaritmica in (False, True):
+        try:
+            with np.errstate(over='raise', divide='raise', invalid='raise'):
+                q0 = np.log(semilla / x_ref) if logaritmica else semilla / x_ref
+                def recuperar(q):
+                    return x_ref * (np.exp(q) if logaritmica else q)
+                sol = root(lambda q: modelo(0, recuperar(q), p, u) / escalas,
+                           q0, tol=1e-10)
+                xe = recuperar(sol.x)
+                residuo = float(np.max(np.abs(modelo(0, xe, p, u) / escalas)))
+                if not np.isfinite(residuo):
+                    continue
+                valido = bool(np.all(np.isfinite(xe)) and residuo <= tol_residuo)
+                if residuo < r['residuo']:
+                    r.update(Xe=xe, residuo=residuo, convergencia=bool(sol.success),
+                             raiz_valida=valido, mensaje=str(sol.message))
+                if not valido:
+                    continue
+                if np.any(xe <= 0):
+                    r.update(estado='NO ADMISIBLE')
+                    continue
+                z = variables_algebraicas(0, xe, p, u)
+                if not admisible(xe, z):
+                    r.update(estado='NO ADMISIBLE')
+                    continue
+                ye = salidas(0, xe, p, u)
+                r.update(Xe=xe, Ye=ye, residuo=residuo, convergencia=bool(sol.success),
+                         raiz_valida=True, admisible=True, estado='ADMISIBLE',
+                         auxiliares={k: z[k] for k in DIAGNOSTICOS},
+                         mensaje=str(sol.message))
+                return r
+        except (FloatingPointError, np.linalg.LinAlgError, OverflowError, ValueError) as exc:
+            if not r['mensaje']:
+                r['mensaje'] = str(exc)
+    return r
+
+
+def calcular_rama(p, presiones, P_basal, Pss, x_estimado=None):
+    """Continuación simple desde P_basal en las dos direcciones de Pao.
+
+    Devuelve un registro por presión. Los fallos se mantienen como huecos,
+    y nunca se usan como semillas del siguiente paso.
+    """
+    presiones = np.unique(np.append(np.asarray(presiones, dtype=float), P_basal))
+    if not np.all(np.isfinite(presiones)):
+        raise ValueError('El barrido de presiones debe ser finito.')
+    basal = hallar_equilibrio(p, P_basal, Pss, x_estimado)
+    if not basal['admisible']:
+        raise RuntimeError(f"No se encontró equilibrio basal admisible: "
+                           f"{basal['estado']}; residuo={basal['residuo']:.3e}; "
+                           f"{basal['mensaje']}")
+    resultados = [basal]
+    for barrido in (presiones[presiones < P_basal][::-1], presiones[presiones > P_basal]):
+        semilla = basal['Xe'].copy()
+        for Pao in barrido:
+            r = hallar_equilibrio(p, Pao, Pss, semilla)
+            resultados.append(r)
+            if r['admisible']:
+                semilla = r['Xe'].copy()
+    return sorted(resultados, key=lambda r: r['Pao'])
+
+
+def extraer_rama(rama):
+    """Pao, estados, salidas y magnitudes auxiliares; NaN marca puntos rechazados."""
+    Pao = np.array([r['Pao'] for r in rama])
+    X = np.full((len(rama), len(ESTADOS)), np.nan)
+    Y = np.full((len(rama), len(SALIDAS)), np.nan)
+    Z = {k: np.full(len(rama), np.nan) for k in DIAGNOSTICOS}
+    for i, r in enumerate(rama):
+        if r['admisible']:
+            X[i], Y[i] = r['Xe'], r['Ye']
+            for k in DIAGNOSTICOS:
+                Z[k][i] = r['auxiliares'][k]
+    return Pao, X, Y, Z
